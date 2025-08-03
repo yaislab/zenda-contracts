@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.19;
+
+import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+
+/**
+ * @title EUSDC
+ * @dev Contrato eERC para USDC con privacidad mejorada
+ * Implementa características de privacidad para transferencias empresariales
+ */
+contract EUSDC is ERC20, Ownable, ReentrancyGuard {
+    using ECDSA for bytes32;
+    
+    // Eventos
+    event TokensMinted(address indexed to, uint256 amount, bytes32 indexed privacyId);
+    event TokensBurned(address indexed from, uint256 amount, bytes32 indexed privacyId);
+    event PrivacyIdCreated(bytes32 indexed privacyId, address indexed user);
+    event TransferWithPrivacy(address indexed from, address indexed to, uint256 amount, bytes32 indexed privacyId);
+    
+    // Estructuras
+    struct PrivacyAccount {
+        address user;
+        uint256 balance;
+        uint256 lastActivity;
+        bool isActive;
+        bytes32 privacyId;
+    }
+    
+    struct TransferRecord {
+        address from;
+        address to;
+        uint256 amount;
+        uint256 timestamp;
+        bytes32 privacyId;
+        bool isPrivate;
+    }
+    
+    // Variables de estado
+    mapping(bytes32 => PrivacyAccount) public privacyAccounts;
+    mapping(address => bytes32) public userPrivacyId;
+    mapping(bytes32 => TransferRecord[]) public transferHistory;
+    
+    uint256 public totalSupplyPrivate;
+    uint256 public maxPrivacyBalance;
+    uint256 public minTransferAmount;
+    uint256 public maxTransferAmount;
+    
+    // Constantes
+    uint256 public constant PRIVACY_TIMEOUT = 24 hours;
+    uint256 public constant MAX_PRIVACY_BALANCE = 1000000 * 10**6; // 1M USDC
+    
+    constructor(
+        string memory name,
+        string memory symbol,
+        uint256 initialSupply,
+        uint256 _maxPrivacyBalance,
+        uint256 _minTransferAmount,
+        uint256 _maxTransferAmount
+    ) ERC20(name, symbol) {
+        _mint(msg.sender, initialSupply);
+        maxPrivacyBalance = _maxPrivacyBalance;
+        minTransferAmount = _minTransferAmount;
+        maxTransferAmount = _maxTransferAmount;
+    }
+    
+    /**
+     * @dev Crear cuenta de privacidad
+     */
+    function createPrivacyAccount(bytes32 privacyId) external nonReentrant {
+        require(privacyAccounts[privacyId].user == address(0), "Privacy ID already exists");
+        require(userPrivacyId[msg.sender] == bytes32(0), "User already has privacy account");
+        
+        privacyAccounts[privacyId] = PrivacyAccount({
+            user: msg.sender,
+            balance: 0,
+            lastActivity: block.timestamp,
+            isActive: true,
+            privacyId: privacyId
+        });
+        
+        userPrivacyId[msg.sender] = privacyId;
+        
+        emit PrivacyIdCreated(privacyId, msg.sender);
+    }
+    
+    /**
+     * @dev Mint tokens privados
+     */
+    function mintPrivate(
+        address to,
+        uint256 amount,
+        bytes32 privacyId,
+        bytes memory signature
+    ) external onlyOwner nonReentrant {
+        require(privacyAccounts[privacyId].isActive, "Privacy account not active");
+        require(privacyAccounts[privacyId].balance + amount <= maxPrivacyBalance, "Exceeds max privacy balance");
+        
+        // Verificar firma del oráculo
+        bytes32 messageHash = keccak256(abi.encodePacked(
+            to,
+            amount,
+            privacyId,
+            "MINT_PRIVATE"
+        ));
+        bytes32 ethSignedMessageHash = keccak256(abi.encodePacked(
+            "\x19Ethereum Signed Message:\n32",
+            messageHash
+        ));
+        
+        address signer = ethSignedMessageHash.recover(signature);
+        require(signer == owner(), "Invalid signature");
+        
+        // Mint tokens
+        _mint(to, amount);
+        privacyAccounts[privacyId].balance += amount;
+        privacyAccounts[privacyId].lastActivity = block.timestamp;
+        totalSupplyPrivate += amount;
+        
+        emit TokensMinted(to, amount, privacyId);
+    }
+    
+    /**
+     * @dev Burn tokens privados
+     */
+    function burnPrivate(
+        uint256 amount,
+        bytes32 privacyId
+    ) external nonReentrant {
+        require(privacyAccounts[privacyId].user == msg.sender, "Not privacy account owner");
+        require(privacyAccounts[privacyId].isActive, "Privacy account not active");
+        require(privacyAccounts[privacyId].balance >= amount, "Insufficient privacy balance");
+        
+        // Burn tokens
+        _burn(msg.sender, amount);
+        privacyAccounts[privacyId].balance -= amount;
+        privacyAccounts[privacyId].lastActivity = block.timestamp;
+        totalSupplyPrivate -= amount;
+        
+        emit TokensBurned(msg.sender, amount, privacyId);
+    }
+    
+    /**
+     * @dev Transferencia privada entre cuentas
+     */
+    function transferPrivate(
+        address to,
+        uint256 amount,
+        bytes32 fromPrivacyId,
+        bytes32 toPrivacyId
+    ) external nonReentrant {
+        require(privacyAccounts[fromPrivacyId].user == msg.sender, "Not from privacy account owner");
+        require(privacyAccounts[fromPrivacyId].isActive, "From privacy account not active");
+        require(privacyAccounts[toPrivacyId].isActive, "To privacy account not active");
+        require(privacyAccounts[fromPrivacyId].balance >= amount, "Insufficient privacy balance");
+        require(privacyAccounts[toPrivacyId].balance + amount <= maxPrivacyBalance, "Exceeds max privacy balance");
+        
+        // Transferir entre cuentas privadas
+        privacyAccounts[fromPrivacyId].balance -= amount;
+        privacyAccounts[toPrivacyId].balance += amount;
+        privacyAccounts[fromPrivacyId].lastActivity = block.timestamp;
+        privacyAccounts[toPrivacyId].lastActivity = block.timestamp;
+        
+        // Registrar transferencia
+        TransferRecord memory record = TransferRecord({
+            from: msg.sender,
+            to: to,
+            amount: amount,
+            timestamp: block.timestamp,
+            privacyId: fromPrivacyId,
+            isPrivate: true
+        });
+        
+        transferHistory[fromPrivacyId].push(record);
+        
+        emit TransferWithPrivacy(msg.sender, to, amount, fromPrivacyId);
+    }
+    
+    /**
+     * @dev Transferencia pública con privacidad opcional
+     */
+    function transferWithPrivacy(
+        address to,
+        uint256 amount,
+        bool isPrivate
+    ) external nonReentrant returns (bool) {
+        require(amount >= minTransferAmount, "Amount too low");
+        require(amount <= maxTransferAmount, "Amount too high");
+        require(balanceOf(msg.sender) >= amount, "Insufficient balance");
+        
+        bytes32 privacyId = userPrivacyId[msg.sender];
+        
+        if (isPrivate && privacyId != bytes32(0)) {
+            require(privacyAccounts[privacyId].isActive, "Privacy account not active");
+            require(privacyAccounts[privacyId].balance >= amount, "Insufficient privacy balance");
+            
+            // Transferencia privada
+            privacyAccounts[privacyId].balance -= amount;
+            privacyAccounts[privacyId].lastActivity = block.timestamp;
+            totalSupplyPrivate -= amount;
+            
+            // Registrar transferencia
+            TransferRecord memory record = TransferRecord({
+                from: msg.sender,
+                to: to,
+                amount: amount,
+                timestamp: block.timestamp,
+                privacyId: privacyId,
+                isPrivate: true
+            });
+            
+            transferHistory[privacyId].push(record);
+            
+            emit TransferWithPrivacy(msg.sender, to, amount, privacyId);
+        }
+        
+        // Transferencia normal
+        _transfer(msg.sender, to, amount);
+        return true;
+    }
+    
+    /**
+     * @dev Obtener información de cuenta privada
+     */
+    function getPrivacyAccount(bytes32 privacyId) external view returns (
+        address user,
+        uint256 balance,
+        uint256 lastActivity,
+        bool isActive
+    ) {
+        PrivacyAccount storage account = privacyAccounts[privacyId];
+        return (
+            account.user,
+            account.balance,
+            account.lastActivity,
+            account.isActive
+        );
+    }
+    
+    /**
+     * @dev Obtener historial de transferencias privadas
+     */
+    function getPrivateTransferHistory(bytes32 privacyId) external view returns (
+        address[] memory from,
+        address[] memory to,
+        uint256[] memory amounts,
+        uint256[] memory timestamps
+    ) {
+        TransferRecord[] storage records = transferHistory[privacyId];
+        uint256 length = records.length;
+        
+        from = new address[](length);
+        to = new address[](length);
+        amounts = new uint256[](length);
+        timestamps = new uint256[](length);
+        
+        for (uint256 i = 0; i < length; i++) {
+            from[i] = records[i].from;
+            to[i] = records[i].to;
+            amounts[i] = records[i].amount;
+            timestamps[i] = records[i].timestamp;
+        }
+    }
+    
+    /**
+     * @dev Desactivar cuenta de privacidad (solo owner)
+     */
+    function deactivatePrivacyAccount(bytes32 privacyId) external onlyOwner {
+        require(privacyAccounts[privacyId].isActive, "Account already inactive");
+        
+        privacyAccounts[privacyId].isActive = false;
+        
+        // Transferir balance privado a balance público
+        uint256 privateBalance = privacyAccounts[privacyId].balance;
+        if (privateBalance > 0) {
+            privacyAccounts[privacyId].balance = 0;
+            totalSupplyPrivate -= privateBalance;
+            
+            // Los tokens ya están minted, solo actualizar el balance
+            emit TransferWithPrivacy(
+                privacyAccounts[privacyId].user,
+                privacyAccounts[privacyId].user,
+                privateBalance,
+                privacyId
+            );
+        }
+    }
+    
+    /**
+     * @dev Actualizar configuración
+     */
+    function updateConfig(
+        uint256 _maxPrivacyBalance,
+        uint256 _minTransferAmount,
+        uint256 _maxTransferAmount
+    ) external onlyOwner {
+        maxPrivacyBalance = _maxPrivacyBalance;
+        minTransferAmount = _minTransferAmount;
+        maxTransferAmount = _maxTransferAmount;
+    }
+    
+    /**
+     * @dev Obtener estadísticas de privacidad
+     */
+    function getPrivacyStats() external view returns (
+        uint256 totalPrivateSupply,
+        uint256 activePrivacyAccounts,
+        uint256 totalTransfers
+    ) {
+        totalPrivateSupply = totalSupplyPrivate;
+        
+        // Contar cuentas activas (simplificado)
+        activePrivacyAccounts = 0;
+        totalTransfers = 0;
+        
+        // En una implementación real, se usarían contadores
+        return (totalPrivateSupply, activePrivacyAccounts, totalTransfers);
+    }
+    
+    /**
+     * @dev Función de emergencia para recuperar tokens privados
+     */
+    function emergencyRecoverPrivate(bytes32 privacyId) external onlyOwner {
+        PrivacyAccount storage account = privacyAccounts[privacyId];
+        require(account.isActive, "Account not active");
+        require(account.balance > 0, "No balance to recover");
+        
+        uint256 balance = account.balance;
+        account.balance = 0;
+        account.isActive = false;
+        totalSupplyPrivate -= balance;
+        
+        // Los tokens ya están en la cuenta del usuario
+        emit TokensBurned(account.user, balance, privacyId);
+    }
+} 

@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.19;
+
+import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+
+/**
+ * @title TokenHome
+ * @dev Contrato ICTT para tokens en la cadena origen (Avalanche)
+ * Maneja el bloqueo de tokens y la comunicación con la cadena destino
+ */
+contract TokenHome is ERC20, Ownable, ReentrancyGuard {
+    
+    // Eventos
+    event TokensLocked(address indexed user, uint256 amount, bytes32 indexed transferId);
+    event TokensUnlocked(address indexed user, uint256 amount, bytes32 indexed transferId);
+    event TransferInitiated(address indexed user, uint256 amount, bytes32 indexed transferId);
+    
+    // Estructuras
+    struct Transfer {
+        address user;
+        uint256 amount;
+        uint256 timestamp;
+        bool isCompleted;
+        bool isCancelled;
+    }
+    
+    // Variables de estado
+    mapping(bytes32 => Transfer) public transfers;
+    mapping(address => uint256) public lockedBalances;
+    
+    uint256 public totalLocked;
+    uint256 public minTransferAmount;
+    uint256 public maxTransferAmount;
+    
+    // Constantes
+    bytes32 public constant DOMAIN_SEPARATOR = keccak256("TokenHome");
+    
+    constructor(
+        string memory name,
+        string memory symbol,
+        uint256 initialSupply,
+        uint256 _minTransferAmount,
+        uint256 _maxTransferAmount
+    ) ERC20(name, symbol) {
+        _mint(msg.sender, initialSupply);
+        minTransferAmount = _minTransferAmount;
+        maxTransferAmount = _maxTransferAmount;
+    }
+    
+    /**
+     * @dev Iniciar transferencia bloqueando tokens
+     */
+    function initiateTransfer(uint256 amount) external nonReentrant returns (bytes32) {
+        require(amount >= minTransferAmount, "Amount too low");
+        require(amount <= maxTransferAmount, "Amount too high");
+        require(balanceOf(msg.sender) >= amount, "Insufficient balance");
+        
+        bytes32 transferId = keccak256(abi.encodePacked(
+            msg.sender,
+            amount,
+            block.timestamp,
+            block.chainid
+        ));
+        
+        require(transfers[transferId].timestamp == 0, "Transfer ID collision");
+        
+        // Bloquear tokens
+        _transfer(msg.sender, address(this), amount);
+        lockedBalances[msg.sender] += amount;
+        totalLocked += amount;
+        
+        // Crear transferencia
+        transfers[transferId] = Transfer({
+            user: msg.sender,
+            amount: amount,
+            timestamp: block.timestamp,
+            isCompleted: false,
+            isCancelled: false
+        });
+        
+        emit TokensLocked(msg.sender, amount, transferId);
+        emit TransferInitiated(msg.sender, amount, transferId);
+        
+        return transferId;
+    }
+    
+    /**
+     * @dev Completar transferencia (llamado por el oráculo)
+     */
+    function completeTransfer(
+        bytes32 transferId,
+        bytes memory signature
+    ) external onlyOwner nonReentrant {
+        Transfer storage transfer = transfers[transferId];
+        require(transfer.timestamp != 0, "Transfer not found");
+        require(!transfer.isCompleted, "Transfer already completed");
+        require(!transfer.isCancelled, "Transfer was cancelled");
+        
+        // Verificar firma del oráculo (simplificado)
+        bytes32 messageHash = keccak256(abi.encodePacked(
+            transferId,
+            "COMPLETE"
+        ));
+        bytes32 ethSignedMessageHash = keccak256(abi.encodePacked(
+            "\x19Ethereum Signed Message:\n32",
+            messageHash
+        ));
+        
+        address signer = recoverSigner(ethSignedMessageHash, signature);
+        require(signer == owner(), "Invalid signature");
+        
+        // Desbloquear tokens
+        lockedBalances[transfer.user] -= transfer.amount;
+        totalLocked -= transfer.amount;
+        transfer.isCompleted = true;
+        
+        emit TokensUnlocked(transfer.user, transfer.amount, transferId);
+    }
+    
+    /**
+     * @dev Cancelar transferencia (llamado por el usuario)
+     */
+    function cancelTransfer(bytes32 transferId) external nonReentrant {
+        Transfer storage transfer = transfers[transferId];
+        require(transfer.user == msg.sender, "Not transfer owner");
+        require(transfer.timestamp != 0, "Transfer not found");
+        require(!transfer.isCompleted, "Transfer already completed");
+        require(!transfer.isCancelled, "Transfer already cancelled");
+        
+        // Verificar tiempo de espera (24 horas)
+        require(block.timestamp >= transfer.timestamp + 24 hours, "Too early to cancel");
+        
+        // Desbloquear tokens
+        lockedBalances[transfer.user] -= transfer.amount;
+        totalLocked -= transfer.amount;
+        transfer.isCancelled = true;
+        
+        // Devolver tokens al usuario
+        _transfer(address(this), transfer.user, transfer.amount);
+        
+        emit TokensUnlocked(transfer.user, transfer.amount, transferId);
+    }
+    
+    /**
+     * @dev Obtener información de una transferencia
+     */
+    function getTransfer(bytes32 transferId) external view returns (
+        address user,
+        uint256 amount,
+        uint256 timestamp,
+        bool isCompleted,
+        bool isCancelled
+    ) {
+        Transfer storage transfer = transfers[transferId];
+        return (
+            transfer.user,
+            transfer.amount,
+            transfer.timestamp,
+            transfer.isCompleted,
+            transfer.isCancelled
+        );
+    }
+    
+    /**
+     * @dev Obtener balance bloqueado de un usuario
+     */
+    function getLockedBalance(address user) external view returns (uint256) {
+        return lockedBalances[user];
+    }
+    
+    /**
+     * @dev Obtener balance disponible (no bloqueado)
+     */
+    function getAvailableBalance(address user) external view returns (uint256) {
+        return balanceOf(user) - lockedBalances[user];
+    }
+    
+    /**
+     * @dev Actualizar límites de transferencia
+     */
+    function updateTransferLimits(uint256 _minAmount, uint256 _maxAmount) external onlyOwner {
+        minTransferAmount = _minAmount;
+        maxTransferAmount = _maxAmount;
+    }
+    
+    /**
+     * @dev Recuperar signer de una firma
+     */
+    function recoverSigner(bytes32 hash, bytes memory signature) internal pure returns (address) {
+        require(signature.length == 65, "Invalid signature length");
+        
+        bytes32 r;
+        bytes32 s;
+        uint8 v;
+        
+        assembly {
+            r := mload(add(signature, 32))
+            s := mload(add(signature, 64))
+            v := byte(0, mload(add(signature, 96)))
+        }
+        
+        if (v < 27) v += 27;
+        require(v == 27 || v == 28, "Invalid signature 'v' value");
+        
+        return ecrecover(hash, v, r, s);
+    }
+    
+    /**
+     * @dev Función de emergencia para recuperar tokens bloqueados
+     */
+    function emergencyUnlock(bytes32 transferId) external onlyOwner {
+        Transfer storage transfer = transfers[transferId];
+        require(transfer.timestamp != 0, "Transfer not found");
+        require(!transfer.isCompleted, "Transfer already completed");
+        require(!transfer.isCancelled, "Transfer already cancelled");
+        
+        // Desbloquear tokens
+        lockedBalances[transfer.user] -= transfer.amount;
+        totalLocked -= transfer.amount;
+        transfer.isCancelled = true;
+        
+        // Devolver tokens al usuario
+        _transfer(address(this), transfer.user, transfer.amount);
+        
+        emit TokensUnlocked(transfer.user, transfer.amount, transferId);
+    }
+} 

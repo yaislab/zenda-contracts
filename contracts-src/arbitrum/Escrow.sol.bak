@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.19;
+
+import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+
+/**
+ * @title Escrow
+ * @dev Contrato de custodia para transferencias entre cadenas
+ * Maneja el depósito y liberación de tokens durante las transferencias
+ */
+contract Escrow is Ownable, ReentrancyGuard {
+    using SafeERC20 for IERC20;
+    
+    // Eventos
+    event TokensDeposited(address indexed user, address indexed token, uint256 amount, bytes32 indexed transferId);
+    event TokensReleased(address indexed user, address indexed token, uint256 amount, bytes32 indexed transferId);
+    event TransferCancelled(address indexed user, address indexed token, uint256 amount, bytes32 indexed transferId);
+    event FeeCollected(address indexed token, uint256 amount);
+    
+    // Estructuras
+    struct Transfer {
+        address user;
+        address token;
+        uint256 amount;
+        uint256 fee;
+        uint256 timestamp;
+        bool isCompleted;
+        bool isCancelled;
+        string destinationChain;
+        string destinationAddress;
+    }
+    
+    // Variables de estado
+    mapping(bytes32 => Transfer) public transfers;
+    mapping(address => uint256) public userBalances;
+    mapping(address => uint256) public collectedFees;
+    
+    uint256 public totalDeposited;
+    uint256 public totalFees;
+    uint256 public minTransferAmount;
+    uint256 public maxTransferAmount;
+    uint256 public feePercentage; // En basis points (100 = 1%)
+    
+    // Constantes
+    uint256 public constant FEE_DENOMINATOR = 10000;
+    uint256 public constant MAX_FEE_PERCENTAGE = 500; // 5%
+    
+    constructor(
+        uint256 _minTransferAmount,
+        uint256 _maxTransferAmount,
+        uint256 _feePercentage
+    ) {
+        minTransferAmount = _minTransferAmount;
+        maxTransferAmount = _maxTransferAmount;
+        feePercentage = _feePercentage;
+    }
+    
+    /**
+     * @dev Depositar tokens para transferencia
+     */
+    function depositTokens(
+        address token,
+        uint256 amount,
+        string memory destinationChain,
+        string memory destinationAddress
+    ) external nonReentrant returns (bytes32) {
+        require(amount >= minTransferAmount, "Amount too low");
+        require(amount <= maxTransferAmount, "Amount too high");
+        require(bytes(destinationChain).length > 0, "Invalid destination chain");
+        require(bytes(destinationAddress).length > 0, "Invalid destination address");
+        
+        // Calcular fee
+        uint256 fee = (amount * feePercentage) / FEE_DENOMINATOR;
+        uint256 netAmount = amount - fee;
+        
+        bytes32 transferId = keccak256(abi.encodePacked(
+            msg.sender,
+            token,
+            amount,
+            block.timestamp,
+            block.chainid
+        ));
+        
+        require(transfers[transferId].timestamp == 0, "Transfer ID collision");
+        
+        // Transferir tokens al contrato
+        IERC20(token).safeTransferFrom(msg.sender, address(this), amount);
+        
+        // Crear transferencia
+        transfers[transferId] = Transfer({
+            user: msg.sender,
+            token: token,
+            amount: netAmount,
+            fee: fee,
+            timestamp: block.timestamp,
+            isCompleted: false,
+            isCancelled: false,
+            destinationChain: destinationChain,
+            destinationAddress: destinationAddress
+        });
+        
+        userBalances[msg.sender] += netAmount;
+        totalDeposited += netAmount;
+        collectedFees[token] += fee;
+        totalFees += fee;
+        
+        emit TokensDeposited(msg.sender, token, netAmount, transferId);
+        
+        return transferId;
+    }
+    
+    /**
+     * @dev Liberar tokens (llamado por el oráculo)
+     */
+    function releaseTokens(
+        bytes32 transferId,
+        bytes memory signature
+    ) external onlyOwner nonReentrant {
+        Transfer storage transfer = transfers[transferId];
+        require(transfer.timestamp != 0, "Transfer not found");
+        require(!transfer.isCompleted, "Transfer already completed");
+        require(!transfer.isCancelled, "Transfer was cancelled");
+        
+        // Verificar firma del oráculo
+        bytes32 messageHash = keccak256(abi.encodePacked(
+            transferId,
+            "RELEASE"
+        ));
+        bytes32 ethSignedMessageHash = keccak256(abi.encodePacked(
+            "\x19Ethereum Signed Message:\n32",
+            messageHash
+        ));
+        
+        address signer = recoverSigner(ethSignedMessageHash, signature);
+        require(signer == owner(), "Invalid signature");
+        
+        // Liberar tokens
+        userBalances[transfer.user] -= transfer.amount;
+        totalDeposited -= transfer.amount;
+        transfer.isCompleted = true;
+        
+        // Transferir tokens al usuario
+        IERC20(transfer.token).safeTransfer(transfer.user, transfer.amount);
+        
+        emit TokensReleased(transfer.user, transfer.token, transfer.amount, transferId);
+    }
+    
+    /**
+     * @dev Cancelar transferencia (llamado por el usuario)
+     */
+    function cancelTransfer(bytes32 transferId) external nonReentrant {
+        Transfer storage transfer = transfers[transferId];
+        require(transfer.user == msg.sender, "Not transfer owner");
+        require(transfer.timestamp != 0, "Transfer not found");
+        require(!transfer.isCompleted, "Transfer already completed");
+        require(!transfer.isCancelled, "Transfer already cancelled");
+        
+        // Verificar tiempo de espera (12 horas)
+        require(block.timestamp >= transfer.timestamp + 12 hours, "Too early to cancel");
+        
+        // Cancelar transferencia
+        userBalances[transfer.user] -= transfer.amount;
+        totalDeposited -= transfer.amount;
+        transfer.isCancelled = true;
+        
+        // Devolver tokens al usuario (sin fee)
+        uint256 totalAmount = transfer.amount + transfer.fee;
+        IERC20(transfer.token).safeTransfer(transfer.user, totalAmount);
+        
+        // Revertir fee
+        collectedFees[transfer.token] -= transfer.fee;
+        totalFees -= transfer.fee;
+        
+        emit TransferCancelled(transfer.user, transfer.token, totalAmount, transferId);
+    }
+    
+    /**
+     * @dev Obtener información de una transferencia
+     */
+    function getTransfer(bytes32 transferId) external view returns (
+        address user,
+        address token,
+        uint256 amount,
+        uint256 fee,
+        uint256 timestamp,
+        bool isCompleted,
+        bool isCancelled,
+        string memory destinationChain,
+        string memory destinationAddress
+    ) {
+        Transfer storage transfer = transfers[transferId];
+        return (
+            transfer.user,
+            transfer.token,
+            transfer.amount,
+            transfer.fee,
+            transfer.timestamp,
+            transfer.isCompleted,
+            transfer.isCancelled,
+            transfer.destinationChain,
+            transfer.destinationAddress
+        );
+    }
+    
+    /**
+     * @dev Obtener balance de un usuario
+     */
+    function getUserBalance(address user) external view returns (uint256) {
+        return userBalances[user];
+    }
+    
+    /**
+     * @dev Obtener fees recolectados por token
+     */
+    function getCollectedFees(address token) external view returns (uint256) {
+        return collectedFees[token];
+    }
+    
+    /**
+     * @dev Retirar fees (solo owner)
+     */
+    function withdrawFees(address token, address to) external onlyOwner {
+        uint256 amount = collectedFees[token];
+        require(amount > 0, "No fees to withdraw");
+        
+        collectedFees[token] = 0;
+        totalFees -= amount;
+        
+        IERC20(token).safeTransfer(to, amount);
+        emit FeeCollected(token, amount);
+    }
+    
+    /**
+     * @dev Actualizar configuración
+     */
+    function updateConfig(
+        uint256 _minAmount,
+        uint256 _maxAmount,
+        uint256 _feePercentage
+    ) external onlyOwner {
+        require(_feePercentage <= MAX_FEE_PERCENTAGE, "Fee too high");
+        
+        minTransferAmount = _minAmount;
+        maxTransferAmount = _maxAmount;
+        feePercentage = _feePercentage;
+    }
+    
+    /**
+     * @dev Recuperar signer de una firma
+     */
+    function recoverSigner(bytes32 hash, bytes memory signature) internal pure returns (address) {
+        require(signature.length == 65, "Invalid signature length");
+        
+        bytes32 r;
+        bytes32 s;
+        uint8 v;
+        
+        assembly {
+            r := mload(add(signature, 32))
+            s := mload(add(signature, 64))
+            v := byte(0, mload(add(signature, 96)))
+        }
+        
+        if (v < 27) v += 27;
+        require(v == 27 || v == 28, "Invalid signature 'v' value");
+        
+        return ecrecover(hash, v, r, s);
+    }
+    
+    /**
+     * @dev Función de emergencia para liberar tokens
+     */
+    function emergencyRelease(bytes32 transferId) external onlyOwner {
+        Transfer storage transfer = transfers[transferId];
+        require(transfer.timestamp != 0, "Transfer not found");
+        require(!transfer.isCompleted, "Transfer already completed");
+        require(!transfer.isCancelled, "Transfer already cancelled");
+        
+        // Liberar tokens
+        userBalances[transfer.user] -= transfer.amount;
+        totalDeposited -= transfer.amount;
+        transfer.isCompleted = true;
+        
+        // Transferir tokens al usuario
+        IERC20(transfer.token).safeTransfer(transfer.user, transfer.amount);
+        
+        emit TokensReleased(transfer.user, transfer.token, transfer.amount, transferId);
+    }
+    
+    /**
+     * @dev Función de emergencia para cancelar transferencias
+     */
+    function emergencyCancel(bytes32 transferId) external onlyOwner {
+        Transfer storage transfer = transfers[transferId];
+        require(transfer.timestamp != 0, "Transfer not found");
+        require(!transfer.isCompleted, "Transfer already completed");
+        require(!transfer.isCancelled, "Transfer already cancelled");
+        
+        // Cancelar transferencia
+        userBalances[transfer.user] -= transfer.amount;
+        totalDeposited -= transfer.amount;
+        transfer.isCancelled = true;
+        
+        // Devolver tokens al usuario (sin fee)
+        uint256 totalAmount = transfer.amount + transfer.fee;
+        IERC20(transfer.token).safeTransfer(transfer.user, totalAmount);
+        
+        // Revertir fee
+        collectedFees[transfer.token] -= transfer.fee;
+        totalFees -= transfer.fee;
+        
+        emit TransferCancelled(transfer.user, transfer.token, totalAmount, transferId);
+    }
+} 

@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.19;
+
+import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+
+/**
+ * @title TokenRemote
+ * @dev Contrato ICTT para tokens en la cadena destino (Avalanche)
+ * Maneja la liberación de tokens cuando se completa la transferencia
+ */
+contract TokenRemote is ERC20, Ownable, ReentrancyGuard {
+    
+    // Eventos
+    event TokensReleased(address indexed user, uint256 amount, bytes32 indexed transferId);
+    event TransferCompleted(address indexed user, uint256 amount, bytes32 indexed transferId);
+    
+    // Estructuras
+    struct Transfer {
+        address user;
+        uint256 amount;
+        uint256 timestamp;
+        bool isCompleted;
+        bool isCancelled;
+    }
+    
+    // Variables de estado
+    mapping(bytes32 => Transfer) public transfers;
+    mapping(address => uint256) public pendingBalances;
+    
+    uint256 public totalPending;
+    uint256 public minTransferAmount;
+    uint256 public maxTransferAmount;
+    
+    // Constantes
+    bytes32 public constant DOMAIN_SEPARATOR = keccak256("TokenRemote");
+    
+    constructor(
+        string memory name,
+        string memory symbol,
+        uint256 initialSupply,
+        uint256 _minTransferAmount,
+        uint256 _maxTransferAmount
+    ) ERC20(name, symbol) {
+        _mint(msg.sender, initialSupply);
+        minTransferAmount = _minTransferAmount;
+        maxTransferAmount = _maxTransferAmount;
+    }
+    
+    /**
+     * @dev Crear transferencia pendiente (llamado por el oráculo)
+     */
+    function createPendingTransfer(
+        bytes32 transferId,
+        address user,
+        uint256 amount,
+        bytes memory signature
+    ) external onlyOwner nonReentrant {
+        require(amount >= minTransferAmount, "Amount too low");
+        require(amount <= maxTransferAmount, "Amount too high");
+        require(transfers[transferId].timestamp == 0, "Transfer ID already exists");
+        
+        // Verificar firma del oráculo
+        bytes32 messageHash = keccak256(abi.encodePacked(
+            transferId,
+            user,
+            amount,
+            "PENDING"
+        ));
+        bytes32 ethSignedMessageHash = keccak256(abi.encodePacked(
+            "\x19Ethereum Signed Message:\n32",
+            messageHash
+        ));
+        
+        address signer = recoverSigner(ethSignedMessageHash, signature);
+        require(signer == owner(), "Invalid signature");
+        
+        // Crear transferencia pendiente
+        transfers[transferId] = Transfer({
+            user: user,
+            amount: amount,
+            timestamp: block.timestamp,
+            isCompleted: false,
+            isCancelled: false
+        });
+        
+        pendingBalances[user] += amount;
+        totalPending += amount;
+    }
+    
+    /**
+     * @dev Completar transferencia liberando tokens
+     */
+    function completeTransfer(bytes32 transferId) external nonReentrant {
+        Transfer storage transfer = transfers[transferId];
+        require(transfer.timestamp != 0, "Transfer not found");
+        require(!transfer.isCompleted, "Transfer already completed");
+        require(!transfer.isCancelled, "Transfer was cancelled");
+        require(transfer.user == msg.sender, "Not transfer owner");
+        
+        // Liberar tokens
+        pendingBalances[transfer.user] -= transfer.amount;
+        totalPending -= transfer.amount;
+        transfer.isCompleted = true;
+        
+        // Mint tokens al usuario
+        _mint(transfer.user, transfer.amount);
+        
+        emit TokensReleased(transfer.user, transfer.amount, transferId);
+        emit TransferCompleted(transfer.user, transfer.amount, transferId);
+    }
+    
+    /**
+     * @dev Cancelar transferencia pendiente (llamado por el oráculo)
+     */
+    function cancelTransfer(
+        bytes32 transferId,
+        bytes memory signature
+    ) external onlyOwner nonReentrant {
+        Transfer storage transfer = transfers[transferId];
+        require(transfer.timestamp != 0, "Transfer not found");
+        require(!transfer.isCompleted, "Transfer already completed");
+        require(!transfer.isCancelled, "Transfer already cancelled");
+        
+        // Verificar firma del oráculo
+        bytes32 messageHash = keccak256(abi.encodePacked(
+            transferId,
+            "CANCEL"
+        ));
+        bytes32 ethSignedMessageHash = keccak256(abi.encodePacked(
+            "\x19Ethereum Signed Message:\n32",
+            messageHash
+        ));
+        
+        address signer = recoverSigner(ethSignedMessageHash, signature);
+        require(signer == owner(), "Invalid signature");
+        
+        // Cancelar transferencia
+        pendingBalances[transfer.user] -= transfer.amount;
+        totalPending -= transfer.amount;
+        transfer.isCancelled = true;
+    }
+    
+    /**
+     * @dev Obtener información de una transferencia
+     */
+    function getTransfer(bytes32 transferId) external view returns (
+        address user,
+        uint256 amount,
+        uint256 timestamp,
+        bool isCompleted,
+        bool isCancelled
+    ) {
+        Transfer storage transfer = transfers[transferId];
+        return (
+            transfer.user,
+            transfer.amount,
+            transfer.timestamp,
+            transfer.isCompleted,
+            transfer.isCancelled
+        );
+    }
+    
+    /**
+     * @dev Obtener balance pendiente de un usuario
+     */
+    function getPendingBalance(address user) external view returns (uint256) {
+        return pendingBalances[user];
+    }
+    
+    /**
+     * @dev Obtener balance disponible (incluyendo pendiente)
+     */
+    function getAvailableBalance(address user) external view returns (uint256) {
+        return balanceOf(user) + pendingBalances[user];
+    }
+    
+    /**
+     * @dev Obtener transferencias pendientes de un usuario
+     */
+    function getPendingTransfers(address user) external view returns (bytes32[] memory) {
+        // Esta función requeriría un mapping adicional para eficiencia
+        // Por simplicidad, retornamos un array vacío
+        bytes32[] memory empty;
+        return empty;
+    }
+    
+    /**
+     * @dev Actualizar límites de transferencia
+     */
+    function updateTransferLimits(uint256 _minAmount, uint256 _maxAmount) external onlyOwner {
+        minTransferAmount = _minAmount;
+        maxTransferAmount = _maxAmount;
+    }
+    
+    /**
+     * @dev Recuperar signer de una firma
+     */
+    function recoverSigner(bytes32 hash, bytes memory signature) internal pure returns (address) {
+        require(signature.length == 65, "Invalid signature length");
+        
+        bytes32 r;
+        bytes32 s;
+        uint8 v;
+        
+        assembly {
+            r := mload(add(signature, 32))
+            s := mload(add(signature, 64))
+            v := byte(0, mload(add(signature, 96)))
+        }
+        
+        if (v < 27) v += 27;
+        require(v == 27 || v == 28, "Invalid signature 'v' value");
+        
+        return ecrecover(hash, v, r, s);
+    }
+    
+    /**
+     * @dev Función de emergencia para cancelar transferencias
+     */
+    function emergencyCancel(bytes32 transferId) external onlyOwner {
+        Transfer storage transfer = transfers[transferId];
+        require(transfer.timestamp != 0, "Transfer not found");
+        require(!transfer.isCompleted, "Transfer already completed");
+        require(!transfer.isCancelled, "Transfer already cancelled");
+        
+        // Cancelar transferencia
+        pendingBalances[transfer.user] -= transfer.amount;
+        totalPending -= transfer.amount;
+        transfer.isCancelled = true;
+    }
+    
+    /**
+     * @dev Mint tokens para el sistema (solo owner)
+     */
+    function mint(address to, uint256 amount) external onlyOwner {
+        _mint(to, amount);
+    }
+    
+    /**
+     * @dev Burn tokens del sistema (solo owner)
+     */
+    function burn(address from, uint256 amount) external onlyOwner {
+        _burn(from, amount);
+    }
+} 
